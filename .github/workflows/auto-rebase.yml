@@ -1,0 +1,109 @@
+name: Auto Rebase
+
+on:
+  schedule:
+    # Daily at 04:17 UTC, off the top of the hour to avoid cron queue spikes.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "Test the rebase without pushing"
+        type: boolean
+        default: false
+
+# Never run two rebases against master at once or cancel a push mid-flight.
+concurrency:
+  group: auto-rebase
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  rebase:
+    if: github.repository == 'tracyhatemice/gluetun'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+          # Do not persist credentials to .git/config: fetching upstream must
+          # stay unauthenticated so a fork-scoped PAT is not sent cross-repo.
+          persist-credentials: false
+
+      - name: Rebase onto upstream
+        env:
+          UPSTREAM_URL: https://github.com/passteque/gluetun.git
+          UPSTREAM_BRANCH: master
+          TARGET_BRANCH: master
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+          REBASE_TOKEN: ${{ secrets.REBASE_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ "$DRY_RUN" != true ] && [ -z "$REBASE_TOKEN" ]; then
+            echo "::error::REBASE_TOKEN secret is not set. Configure a fine-grained PAT on this repo with Contents (read/write) and Workflows (read/write)."
+            exit 1
+          fi
+
+          upstream_ref="refs/remotes/upstream/$UPSTREAM_BRANCH"
+          git fetch --no-tags "$UPSTREAM_URL" "refs/heads/$UPSTREAM_BRANCH:$upstream_ref"
+
+          old_head="$(git rev-parse HEAD)"
+          old_short="${old_head::7}"
+          upstream_head="$(git rev-parse "$upstream_ref")"
+          upstream_short="${upstream_head::7}"
+
+          if git merge-base --is-ancestor "$upstream_ref" HEAD; then
+            summary="Already up to date with upstream/$UPSTREAM_BRANCH ($upstream_short); nothing to rebase."
+            echo "$summary"
+            echo "$summary" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          behind="$(git rev-list --count "HEAD..$upstream_ref")"
+          ahead="$(git rev-list --count "$upstream_ref..HEAD")"
+
+          if ! git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            rebase "$upstream_ref"; then
+            conflicts="$(git diff --name-only --diff-filter=U || true)"
+            git rebase --abort 2>/dev/null || true
+            if [ -n "$conflicts" ]; then
+              {
+                echo "Rebase onto upstream/$UPSTREAM_BRANCH ($upstream_short) failed with conflicts:"
+                echo ""
+                while IFS= read -r file; do
+                  [ -n "$file" ] && printf -- '- `%s`\n' "$file"
+                done <<< "$conflicts"
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              summary="Rebase onto upstream/$UPSTREAM_BRANCH ($upstream_short) failed."
+              echo "$summary"
+              echo "$summary" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 1
+          fi
+
+          new_head="$(git rev-parse HEAD)"
+          new_short="${new_head::7}"
+
+          if [ "$DRY_RUN" = true ]; then
+            summary="Dry run: rebased $ahead fork commit(s) onto upstream/$UPSTREAM_BRANCH (+$behind upstream commit(s)): $old_short -> $new_short (not pushed)."
+            echo "$summary"
+            echo "$summary" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Push using a fine-grained PAT so rebased commits touching
+          # .github/workflows/* are accepted and trigger downstream CI/GHCR runs.
+          GIT_TERMINAL_PROMPT=0 git \
+            -c credential.helper= \
+            -c credential.helper='!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$REBASE_TOKEN"; fi; }; f' \
+            push --force-with-lease="refs/heads/$TARGET_BRANCH:$old_head" origin "HEAD:refs/heads/$TARGET_BRANCH"
+
+          summary="Rebased $ahead fork commit(s) onto upstream/$UPSTREAM_BRANCH (+$behind upstream commit(s)): $old_short -> $new_short."
+          echo "$summary"
+          echo "$summary" >> "$GITHUB_STEP_SUMMARY"
