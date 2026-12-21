@@ -29,8 +29,8 @@ jobs:
         with:
           ref: master
           fetch-depth: 0
-          # Do not persist credentials to .git/config: fetching upstream must
-          # stay unauthenticated so a fork-scoped PAT is not sent cross-repo.
+          # Do not persist actions/checkout's GITHUB_TOKEN credentials: upstream
+          # fetches must stay unauthenticated, and pushing uses REBASE_TOKEN.
           persist-credentials: false
 
       - name: Rebase onto upstream
@@ -48,27 +48,71 @@ jobs:
             exit 1
           fi
 
+          # Use a fine-grained PAT only against origin so rebased commits
+          # touching .github/workflows/* are accepted and trigger CI/GHCR runs,
+          # while never persisting the token or sending it to upstream.
+          git_origin() {
+            if [ -n "$REBASE_TOKEN" ]; then
+              GIT_TERMINAL_PROMPT=0 git \
+                -c credential.helper= \
+                -c credential.helper='!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$REBASE_TOKEN"; fi; }; f' \
+                "$@"
+            else
+              GIT_TERMINAL_PROMPT=0 git -c credential.helper= "$@"
+            fi
+          }
+
           upstream_ref="refs/remotes/upstream/$UPSTREAM_BRANCH"
-          git fetch --no-tags "$UPSTREAM_URL" "refs/heads/$UPSTREAM_BRANCH:$upstream_ref"
+          base_ref="refs/auto-rebase/upstream-base"
+
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= fetch --no-tags \
+            "$UPSTREAM_URL" "+refs/heads/$UPSTREAM_BRANCH:$upstream_ref"
+
+          ls_out="$(git_origin ls-remote origin "$base_ref")"
+          saved_base="$(awk -v ref="$base_ref" '$2 == ref { print $1 }' <<< "$ls_out")"
 
           old_head="$(git rev-parse HEAD)"
           old_short="${old_head::7}"
           upstream_head="$(git rev-parse "$upstream_ref")"
           upstream_short="${upstream_head::7}"
 
-          if git merge-base --is-ancestor "$upstream_ref" HEAD; then
-            summary="Already up to date with upstream/$UPSTREAM_BRANCH ($upstream_short); nothing to rebase."
+          # Track the last upstream tip in refs/auto-rebase/upstream-base so
+          # upstream amends or force-pushes do not make git rebase replay old
+          # upstream commits as if they were fork commits.
+          merge_base="$(git merge-base "$upstream_ref" HEAD)"
+          rebase_base="$merge_base"
+          rewritten=false
+          if [ -n "$saved_base" ] \
+            && git cat-file -e "${saved_base}^{commit}" 2>/dev/null \
+            && git merge-base --is-ancestor "$saved_base" HEAD \
+            && ! git merge-base --is-ancestor "$saved_base" "$merge_base"; then
+            rebase_base="$saved_base"
+            rewritten=true
+          fi
+
+          if [ "$rebase_base" = "$upstream_head" ]; then
+            if [ "$saved_base" != "$upstream_head" ]; then
+              if [ "$DRY_RUN" = true ]; then
+                summary="Dry run: already up to date with upstream/$UPSTREAM_BRANCH ($upstream_short); would record $base_ref."
+              else
+                git_origin push --force-with-lease="$base_ref:$saved_base" \
+                  origin "$upstream_head:$base_ref"
+                summary="Already up to date with upstream/$UPSTREAM_BRANCH ($upstream_short); recorded $base_ref."
+              fi
+            else
+              summary="Already up to date with upstream/$UPSTREAM_BRANCH ($upstream_short); nothing to rebase."
+            fi
             echo "$summary"
             echo "$summary" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
-          behind="$(git rev-list --count "HEAD..$upstream_ref")"
-          ahead="$(git rev-list --count "$upstream_ref..HEAD")"
+          behind="$(git rev-list --count "$merge_base..$upstream_ref")"
+          ahead="$(git rev-list --count "$rebase_base..HEAD")"
 
           if ! git -c user.name="github-actions[bot]" \
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            rebase "$upstream_ref"; then
+            rebase --onto "$upstream_ref" "$rebase_base"; then
             conflicts="$(git diff --name-only --diff-filter=U || true)"
             git rebase --abort 2>/dev/null || true
             if [ -n "$conflicts" ]; then
@@ -76,7 +120,9 @@ jobs:
                 echo "Rebase onto upstream/$UPSTREAM_BRANCH ($upstream_short) failed with conflicts:"
                 echo ""
                 while IFS= read -r file; do
-                  [ -n "$file" ] && printf -- '- `%s`\n' "$file"
+                  if [ -n "$file" ]; then
+                    printf -- '- `%s`\n' "$file"
+                  fi
                 done <<< "$conflicts"
               } | tee -a "$GITHUB_STEP_SUMMARY"
             else
@@ -89,21 +135,23 @@ jobs:
 
           new_head="$(git rev-parse HEAD)"
           new_short="${new_head::7}"
+          note=""
+          if [ "$rewritten" = true ]; then
+            note="; upstream history rewritten"
+          fi
 
           if [ "$DRY_RUN" = true ]; then
-            summary="Dry run: rebased $ahead fork commit(s) onto upstream/$UPSTREAM_BRANCH (+$behind upstream commit(s)): $old_short -> $new_short (not pushed)."
+            summary="Dry run: rebased $ahead fork commit(s) onto upstream/$UPSTREAM_BRANCH (+$behind upstream commit(s)$note): $old_short -> $new_short (not pushed)."
             echo "$summary"
             echo "$summary" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
-          # Push using a fine-grained PAT so rebased commits touching
-          # .github/workflows/* are accepted and trigger downstream CI/GHCR runs.
-          GIT_TERMINAL_PROMPT=0 git \
-            -c credential.helper= \
-            -c credential.helper='!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$REBASE_TOKEN"; fi; }; f' \
-            push --force-with-lease="refs/heads/$TARGET_BRANCH:$old_head" origin "HEAD:refs/heads/$TARGET_BRANCH"
+          git_origin push --atomic \
+            --force-with-lease="refs/heads/$TARGET_BRANCH:$old_head" \
+            --force-with-lease="$base_ref:$saved_base" \
+            origin "HEAD:refs/heads/$TARGET_BRANCH" "$upstream_head:$base_ref"
 
-          summary="Rebased $ahead fork commit(s) onto upstream/$UPSTREAM_BRANCH (+$behind upstream commit(s)): $old_short -> $new_short."
+          summary="Rebased $ahead fork commit(s) onto upstream/$UPSTREAM_BRANCH (+$behind upstream commit(s)$note): $old_short -> $new_short."
           echo "$summary"
           echo "$summary" >> "$GITHUB_STEP_SUMMARY"
